@@ -1,0 +1,132 @@
+# Stage 2 Edge bundling build specification (pipeline, no code)
+
+Living instruction document for the **polygonal-strip edge bundling** view on the Adult PCP pipeline. Runs **after** Stage 1 ([`Building of PCP-Step1`](Building of PCP-Step1)); implementation in [`pcp-stage1/`](pcp-stage1/).
+
+---
+
+## 1. Prerequisite
+
+| Item | Detail |
+|------|--------|
+| **Stage 1** | Interactive PCP loaded and brushing correctly |
+| **Source table** | Same as Stage 1: `adult_preprocessed_for_pcp (1).csv` |
+| **Row cap** | First `MAX_ROWS` rows (same as Stage 1, currently 5,000) |
+| **Codebooks** | `codebooks/*.csv` unchanged |
+| **Layout** | **Stacked**: PCP panel above, bundling panel below, one toolbar |
+
+---
+
+## 2. Stage 2 goal (definition of done)
+
+- Render **polygonal strips** between consecutive **visible** PCP axes, revealing density and multivariate trends.
+- **Share** all Stage 1 filter/layout state (no duplicate fetch or divergent selection).
+- Preserve shared brushing, flipping, hiding, ordering, tooltips, and export behavior with Stage 1.
+- Export PNG includes **both** panels.
+
+---
+
+## 3. Pipeline overview (ordered stages)
+
+```mermaid
+flowchart LR
+  inherit[inherit_pcp_state]
+  segments[segment_graph]
+  strips[polygonal_strip_compute]
+  render[strip_render]
+  link[linked_interaction]
+  qa[export_qa]
+  inherit --> segments --> strips --> render --> link --> qa
+```
+
+| Stage | Description |
+|-------|-------------|
+| **inherit_pcp_state** | Read `rows`, `visibleOrder`, `hidden`, `flipped`, `brushByDim`, `highlightIndex` from shared module |
+| **segment_graph** | For each adjacent visible axis pair, build straight segment `(x_i,y_i)→(x_{i+1},y_{i+1})` using same scales as PCP |
+| **polygonal_strip_compute** | Build clustered axis bands, scaled bundling axes, bundled center curves, and offset strip polygons (see §4) |
+| **strip_render** | Draw on `#lines-bundle` with the locked light strip theme (§5) |
+| **linked_interaction** | Any PCP brush/layout/filter change triggers `renderAll()` |
+| **export_qa** | PNG composite; selection counts match PCP |
+
+---
+
+## 4. Polygonal-strip algorithm (locked defaults)
+
+Per adjacent axis pair `(d_a, d_{d+1})` and row index `i`:
+
+1. **Endpoints:** `P0 = (x_a, y_a)`, `P1 = (x_b, y_b)` from `buildYScaleMap` / `yPixelFromScale` (identical to PCP vertices).
+2. **Axis clusters:** group rows by continuous bins or nominal codes for each visible axis; each cluster stores count, rows, and vertical band bounds.
+3. **Pair flows:** for each adjacent visible axis pair, aggregate selected rows into source-cluster to target-cluster flows; keep the largest flows and merge the long tail.
+4. **Bundling axes:** place two internal dashed bundling axes per adjacent pair. Scale each data-axis cluster band down around its center before it enters the middle bundle.
+5. **Center curves:** sample cubic center curves between corresponding bundling-axis cluster centers and apply fixed attraction with strength `0.65`. This value is internal and has no UI control.
+6. **Offset strips:** build fan polygons from data axis to bundling axis, an offset center strip between bundling axes, and the return fan to the next data axis.
+7. **Density shading:** fill strips in grayscale using fixed gamma `0.55`. This value is internal and has no UI control.
+
+**Subsampling:** When unbrushed and `n > SUBSAMPLE_UNBRUSHED`, use the **same** `subsampleIndices(SEED)` as Stage 1 so both panels show the same rows.
+
+**Performance:** Debounce full FDEB recompute ~300 ms on brush drag; cache paths keyed by `(visibleOrder, flipped, hidden, strength)`; fast redraw-only when only selection mask changes.
+
+---
+
+## 5. Visual encoding (bundling panel only)
+
+| Role | Value |
+|------|-------|
+| Canvas background | `#e4e5e9` |
+| Axis stroke | `#aeb4c0` |
+| Axis labels | `#2d3340` |
+| Strip density | Grayscale fill; darker means more selected rows |
+| Hover axis / cluster / strip | Cluster colour highlight with unrelated strips faded |
+| Row highlight | White outline + class stroke (width 2.5+) |
+| PCP panel (above) | Unchanged Stage 1 light theme |
+
+Stage 1 class palette remains **colour-blind–friendly** in the PCP panel. Stage 2 emphasizes density and linked interaction through strip shading and hover highlights.
+
+---
+
+## 6. PCP → bundling feature parity matrix
+
+| Stage 1 feature | Stage 2 behaviour |
+|-----------------|-------------------|
+| CSV ingest / `MAX_ROWS` | Shared; no second load |
+| Axis order (drag, localStorage) | Same x positions |
+| Hide / show axis | Hidden axes omitted from bundles |
+| Flip axis | Endpoints and bundles use flipped scales |
+| Continuous + nominal brushes | Same `computeSelectionMask()` AND logic |
+| Category multi-select filters | Synced via `brushByDim` |
+| `income_encoded` colour | Preserved in Stage 1 status, legend, class bars, and export context |
+| Grey ghost lines | Density strips in Stage 2 |
+| Status + class bars | Single status line for both panels |
+| Tooltip | Click/hover axis, cluster, or strip insight panel |
+| Row highlight input | Both panels |
+| Export PNG | Both panels stacked |
+| Export CSV / JSON | Unchanged (brush selection) |
+| Clear brushes / reset layout | Recomputes both views |
+| Edge-bundling tuning | Fixed internal values; no user-facing strength or gamma controls |
+
+---
+
+## 7. QA checklist
+
+- [ ] Bundling endpoints match PCP vertex y on every visible axis.
+- [ ] Selected row count identical in status after brushing on PCP only.
+- [ ] Flip axis moves bundle endpoints correctly.
+- [ ] Hide axis removes that column from bundling panel.
+- [ ] Export PNG shows PCP plus the polygonal-strip bundling panel.
+- [ ] Removed/non-working tuning controls are absent from the toolbar.
+- [ ] No console errors with 5k rows; interaction remains responsive during brush drag.
+
+---
+
+## 8. File artefacts
+
+| Artefact | Purpose |
+|----------|---------|
+| This file | Stage 2 pipeline contract |
+| `pcp-stage1/js/shared.js` | Shared data and selection |
+| `pcp-stage1/js/pcp-render.js` | Stage 1 straight PCP |
+| `pcp-stage1/js/bundling.js` | Stage 2 FDEB renderer |
+| `pcp-stage1/app.js` | Bootstrap and `renderAll()` |
+
+---
+
+*End of Stage 2 edge bundling specification.*

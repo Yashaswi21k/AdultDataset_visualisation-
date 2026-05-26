@@ -1,0 +1,257 @@
+# Stage 1 PCP build specification (pipeline, no code)
+
+Living instruction document for the first-stage **Parallel Coordinates Plot (PCP)** on the Adult preprocessing pipeline. Implementation can follow any stack; this file defines **what** to build, not **how** to code it.
+
+---
+
+## 1. Context locked to your data
+
+| Item | Detail |
+|------|--------|
+| **Source table** | `adult_preprocessed_for_pcp (1).csv` (same directory as this file) |
+| **Shape** | Full file: 32,561 rows × 15 columns; **Stage 1 load uses first 5,000 rows only** |
+| **Primary key** | Row index (0 … 4,999) within the loaded slice for brushing export and debug highlight |
+
+**Columns (axes candidates):** `age`, `fnlwgt`, `education-num`, `capital-gain`, `capital-loss`, `hours-per-week`, `workclass_encoded`, `education_encoded`, `marital-status_encoded`, `occupation_encoded`, `relationship_encoded`, `race_encoded`, `sex_encoded`, `native-country_encoded`, `income_encoded` (target).
+
+**Observation:** In this file, `age`, `fnlwgt`, `education-num`, `capital-gain`, `capital-loss`, and `hours-per-week` occupy **[0, 1]** (min–max style continuous). Encoded fields are **integer codes** on various ranges (see dictionary). **Do not assume** one global scale across all axes; each axis has its own domain and display rule.
+
+---
+
+## 2. Stage 1 goal (definition of done)
+
+- Deliver one **interactive PCP** that supports **multivariate reading**, **subset filtering (brushing)**, and **class-readable structure** using colour by `income_encoded`, **without** training a downstream model in Stage 1.
+- Produce artefacts for later weeks: **preferred axis orders**, **brush-defined cohorts** (row indices or CSV slices), and **preprocessing QA** (outliers, zero-inflated axes, coding oddities).
+
+---
+
+## 3. Pipeline overview (ordered stages)
+
+```mermaid
+flowchart LR
+  ingest[Ingest_and_schema]
+  semantics[Axis_semantics]
+  scale[Per_axis_scaling]
+  layout[Axis_order_and_layout]
+  render[Render_polylines]
+  encode[Colour_and_opacity]
+  interact[Brush_and_controls]
+  qa[QA_and_export]
+  ingest --> semantics --> scale --> layout --> render --> encode --> interact --> qa
+```
+
+Stages **3.1–3.9** below expand each box.
+
+**Stage 2 (edge bundling):** After Stage 1 PCP is working, see [`Building of edge bundling`](Building%20of%20edge%20bundling) for the shared polygonal-strip edge-bundling view.
+
+---
+
+## 3.1 Ingest and schema
+
+- Load CSV; take **first 5,000 data rows** (indices 0–4,999); verify **column count** (15), **dtypes** (float64 for continuous columns, int64 for encoded columns and target).
+- Confirm **missingness** (expect none; if any appear after updates, flag in QA).
+- Maintain a **data dictionary** (Section 4); keep it versioned next to the CSV or in this document’s appendix tables.
+
+---
+
+## 3.2 Axis semantics (target and high-cardinality policy)
+
+**Target axis policy (locked for Stage 1):**
+
+- **Do not** draw `income_encoded` as a vertical PCP axis (avoids double-encoding with colour).
+- Encode class **only** by stroke colour (Section 6).
+- Optional: a **small marginal** (stacked bar or two-segment donut) showing **class counts** for the **current brush selection** vs full data, linked to the same filter state.
+
+**High-cardinality / noisy axes:**
+
+- `native-country_encoded`: **41** distinct codes (0–40). Risk: visual clutter and overplotting. Mitigations: default position **late** in axis order; optional **“Other”** bucket for rare codes once frequencies are known; consider **slightly stronger subsampling** when this axis is visible if performance suffers.
+- `fnlwgt`: **20,812** unique values in [0, 1]—effectively continuous noise for class story. Default **late** in order or **dimmed** (Section 5–6); include only when studying weight-like structure.
+
+---
+
+## 4. Data dictionary (per column)
+
+Use this as the schema row for each axis. **Codebook path** is the file or table that maps each integer code to its human label (create under `codebooks/` beside the CSV if not present yet).
+
+| Column | Role | Type | Value range (this file) | Unique values | PCP axis? | Codebook path (convention) |
+|--------|------|------|-------------------------|---------------|-----------|----------------------------|
+| `age` | Demographic | Continuous (min–max in file) | [0, 1] | 62 | Yes | N/A (show “scaled age” or invert from training metadata if available) |
+| `fnlwgt` | Sampling weight proxy | Continuous (min–max in file) | [0, 1] | 20812 | Yes (optional / late) | N/A |
+| `education-num` | Education level | Ordinal / continuous proxy | [0, 1] | 13 | Yes | Optional: tie ticks to original years if metadata exists |
+| `capital-gain` | Financial | Continuous (min–max in file) | [0, 1] | 119 | Yes | N/A |
+| `capital-loss` | Financial | Continuous (min–max in file) | [0, 1] | 92 | Yes | N/A |
+| `hours-per-week` | Employment | Continuous (min–max in file) | [0, 1] | 22 | Yes | N/A |
+| `workclass_encoded` | Work class | Nominal (integer codes) | 0–7 | 8 | Yes | `codebooks/workclass.csv` |
+| `education_encoded` | Education | Nominal (integer codes) | 0–15 | 16 | Yes | `codebooks/education.csv` |
+| `marital-status_encoded` | Marital | Nominal | 0–6 | 7 | Yes | `codebooks/marital_status.csv` |
+| `occupation_encoded` | Occupation | Nominal | 0–13 | 14 | Yes | `codebooks/occupation.csv` |
+| `relationship_encoded` | Relationship | Nominal | 0–5 | 6 | Yes | `codebooks/relationship.csv` |
+| `race_encoded` | Race | Nominal | 0–4 | 5 | Yes | `codebooks/race.csv` |
+| `sex_encoded` | Sex | Nominal binary | 0–1 | 2 | Yes | `codebooks/sex.csv` |
+| `native-country_encoded` | Country | Nominal (high card.) | 0–40 | 41 | Yes | `codebooks/native_country.csv` |
+| `income_encoded` | Target (>50K vs not) | Binary | 0–1 | 2 | **No axis** | `codebooks/income.csv` (for legend labels only) |
+
+**Codebook file format (recommended):** two columns `code`, `label` (CSV), UTF-8. Legend ticks and tooltips must resolve labels through these files so the PCP never shows raw codes alone.
+
+---
+
+## 5. Per-axis scaling and layout rules (final)
+
+PCP draws each dimension as a vertical axis; each polyline vertex is a **normalized position** on that axis. Rules below are **locked defaults**; allow per-axis **flip** in the UI.
+
+### 5.1 Continuous axes in [0, 1]
+
+Applies to: `age`, `fnlwgt`, `education-num`, `capital-gain`, `capital-loss`, `hours-per-week`.
+
+- Map linearly: bottom = 0, top = 1 (unless user **flips** axis).
+- Tick marks: at least **0, 0.5, 1.0**; if you recover original units from preprocessing notes, show **secondary labels** (e.g. age years) for interpretability.
+- **capital-gain / capital-loss:** expect strong mass at **0**; consider optional **visual break** or note in axis caption (“zero-inflated”); histogram marginal (Section 7) is the main readability aid.
+
+### 5.2 Integer-coded nominal axes
+
+Applies to: all `*_encoded` except treat `sex_encoded` and binary-style fields as nominal with two bands.
+
+- Place each integer code at **equal vertical spacing** ordered by code (0 at bottom, max at top) **or** order by **label** alphabetically once codebook exists—**pick one** and document; default: **numeric code order** for reproducibility.
+- **Jitter:** optional small horizontal jitter **within** the axis strip for ties (many rows share one code); keep jitter **seeded** so screenshots reproduce.
+- **Ticks:** every integer in range with **label** from codebook; if overcrowded (`native-country_encoded`), show **every nth** tick with scroll/zoom on axis caption.
+
+### 5.3 Ordinal special case
+
+- `education-num` is already [0, 1] in file with 13 distinct values—treat as **continuous axis** (Section 5.1). Cross-check against `education_encoded` in QA.
+
+### 5.4 Axis inversion (flip)
+
+- Per-axis toggle: inverted mode swaps 0↔1 or reverses category order. Default **upward = “more”** where intuitive (e.g. hours-per-week: more at top after flip).
+
+### 5.5 Default axis order (initial load)
+
+Suggested left-to-right order for first insight pass:
+
+1. `age`  
+2. `sex_encoded`  
+3. `race_encoded`  
+4. `marital-status_encoded`  
+5. `relationship_encoded`  
+6. `education-num`  
+7. `education_encoded`  
+8. `workclass_encoded`  
+9. `occupation_encoded`  
+10. `hours-per-week`  
+11. `capital-gain`  
+12. `capital-loss`  
+13. `fnlwgt`  
+14. `native-country_encoded`  
+
+**User-reorderable axes:** drag-and-drop reorder is **required** for Stage 1. Persist last order in **session** or a small JSON config (e.g. `pcp_axis_order.json`) for report repeatability.
+
+### 5.6 Hide/show
+
+- Allow hiding an axis without dropping data from the brush logic (hidden axes = no brush, lines still valid for other axes) **or** fully remove from layout—choose one model and document; recommended: **hide removes axis and its brush** from the AND filter.
+
+---
+
+## 6. Visual encoding specification (locked)
+
+### 6.1 Class colour (primary)
+
+- Stroke colour is determined by **`income_encoded`** only.
+- **Palette (colour-blind–friendly, locked defaults):**
+  - Class **0** (e.g. ≤50K): `#0072B2` (blue)
+  - Class **1** (e.g. >50K): `#E69F00` (orange)
+- Do **not** use red–green as the only class distinction. Document these hex values in any report appendix.
+
+### 6.2 Brush emphasis (secondary)
+
+- **Unselected (outside all active brushes):** polylines **neutral grey** `#999999`, alpha **0.06–0.12** (tune with performance), thin stroke (e.g. 0.5–1 px).
+- **Selected (inside intersection of all active brushes):** full class colours from Section 6.1, alpha **0.35–0.85** (increase as selection count drops), stroke width **1.2–2 px**.
+- **Hover highlight (optional):** single line **black** or **high-contrast** outline without replacing class hue (accessibility).
+
+### 6.3 Density / overplot (~5k lines)
+
+- Dataset cap: **5,000 rows** loaded. Apply **global** alpha from Section 6.2; with ≤5k rows, **draw all lines** when unbrushed (subsampling cap may exceed n). **Full fidelity** when brushed count &lt; threshold (e.g. 5,000).
+- Optional upgrade path: **2D density heatmap** behind lines on adjacent axis pairs (later iteration).
+
+### 6.4 Legend (required on canvas)
+
+- **Class legend:** swatch + label from `codebooks/income.csv` for 0 and 1.
+- **Selection legend:** “Background: all data” vs “Foreground: brushed selection” (grey swatch vs coloured swatch).
+
+### 6.5 Rendering quality
+
+- Enable **anti-aliasing** where available; respect **device pixel ratio** so brush rectangles stay crisp on HiDPI.
+
+---
+
+## 7. Brushing, interaction, marginals, tooltips, export
+
+### 7.1 Brush types
+
+- **Continuous axes:** axis-aligned **vertical interval** brush (1D range on that dimension).
+- **Nominal encoded axes:** **multi-select** of allowed codes **or** a **band** spanning selected codes—prefer **multi-select checklist** next to axis for clarity when cardinality ≤ 16; for `native-country_encoded`, prefer **searchable multi-select** or brush-as-range over sorted frequency order.
+
+### 7.2 Filter logic
+
+- **Multiple brushes:** combine with **AND** across axes (standard PCP semantics).
+- **Per-axis:** clear brush; **global:** clear all brushes and reset selection to full dataset.
+
+### 7.3 Brush feedback
+
+- Always show **selected row count** / **total rows**.
+- Show **class proportion** in selection (counts or percentages for each `income_encoded` value), synced with optional marginal chart in Section 3.2.
+
+### 7.4 Marginals (strongly recommended)
+
+- Per continuous axis: thin **histogram** or **tick rug** of **full data** (ghost) overlaid with **brushed subset** (solid or darker).
+- For encoded axes: **bar chart** of counts, full vs brushed, aligned to the same code order as the axis.
+
+### 7.5 Other controls
+
+- **Flip axis**, **hide/show axis**, **reset view** (axes order optional to reset—specify: reset = clear brushes only **or** also restore default order—recommend **two buttons**: “Clear brushes” and “Reset layout”).
+
+### 7.6 Tooltip
+
+- On hover near a polyline: show **row index**, **raw column values**, and **decoded labels** from codebooks for encoded fields.
+
+### 7.7 Debug
+
+- Optional: jump to / highlight row by **index**.
+
+### 7.8 Export
+
+- **Image:** PNG or SVG of current view including legend and active brushes.
+- **Data:** export **list of row indices** or **CSV subset** of brushed rows for notebooks / modelling weeks.
+
+---
+
+## 8. QA checklist (run before trusting Stage 1 for downstream work)
+
+- [ ] Loaded row count is **5,000** (first slice of source CSV); column set matches dictionary.
+- [ ] All encoded columns resolve through codebooks; no orphan codes.
+- [ ] Brushed row count equals filter applied in a table tool (spot-check on random brush).
+- [ ] **capital-gain** / **capital-loss** zero-inflation visible; brushing on gains behaves as expected.
+- [ ] **education-num** vs **education_encoded**: spot-check joint brushes for inconsistent combinations (preprocessing sanity).
+- [ ] Class colours match legend; flipping an axis does not break brush semantics.
+- [ ] Export file re-loads in notebook and preserves **income_encoded** distribution vs on-screen counts.
+
+---
+
+## 9. Tooling note (implementation-agnostic)
+
+Prefer a stack that supports **D3-style brushes**, **WebGL** or canvas for performance at ~5k segments (full file is ~32k), or a mature PCP component—implement **against this spec**, not the other way around. Keep **codebooks** external so labels can be corrected without retraining.
+
+---
+
+## 10. File artefact checklist (for you over the coming weeks)
+
+| Artefact | Purpose |
+|----------|---------|
+| This file | Stage 1 pipeline and viz contract |
+| `codebooks/*.csv` | Human-readable labels |
+| `pcp_axis_order.json` (optional) | Saved axis order |
+| Exported brush indices / CSV | Cohort for modelling / ablations |
+| Screenshots / SVG | Report figures with reproducible state |
+| `pcp-stage1/` | Current browser implementation for Stage 1 PCP plus the linked Stage 2 edge-bundling view |
+
+---
+
+*End of Stage 1 PCP build specification.*
